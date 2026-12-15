@@ -1,9 +1,8 @@
 #!/bin/bash
 # vpn-watchdog — сторож VPN. Запускается раз в минуту (vpn-watchdog.timer) и сам чинит то, что сломалось:
-#   * не загружен модуль ядра (после обновления ядра) -> пересобирает и загружает;
+#   * не загружен модуль ядра -> пробует загрузить, без автоматического apt/DKMS;
 #   * выключилась пересылка пакетов -> включает;
-#   * упал интерфейс awg0 или слушает не тот порт -> перезапускает; не помогло 3 раза -> пересоздаёт
-#     конфиг сервера из сохранённых настроек и перезапускает;
+#   * упал интерфейс awg0 или слушает не тот порт -> перезапускает с увеличивающейся паузой;
 #   * пропали правила iptables (их снёс ufw, docker, другой скрипт) -> ставит заново;
 #   * сменился сетевой интерфейс выхода -> переписывает NAT;
 #   * сменился внешний IP сервера -> пересобирает конфиги устройств под новый IP.
@@ -11,7 +10,6 @@
 
 IFACE=awg0
 LOG=/var/log/vpn-watchdog.log
-FAILS=/run/vpn-watchdog.fails
 SERVER=/etc/vpn/server.json
 LOCK=/run/vpn-watchdog.lock
 
@@ -27,9 +25,51 @@ log() {
   (( $(date +%s) - last < 3600 )) && return 0
   touch "$key"
   if [[ -x /usr/local/bin/vpn-bot && -f /etc/vpn/bot.env ]]; then
-    (timeout 30 /usr/local/bin/vpn-bot notify "🛠 Сторож: $*" >/dev/null 2>&1 &)
+    (timeout 30 /usr/local/bin/vpn-bot notify "🛠 Сторож: $*" 9>&- >/dev/null 2>&1 &)
   fi
 }
+# Пауза между попытками: 60, 120, 240, 480, затем 900 секунд.
+# /run очищается при загрузке, время берём монотонное.
+counter() {
+  local n
+  n=$(cat "$1" 2>/dev/null)
+  [[ $n =~ ^(0|[1-9][0-9]{0,11})$ ]] || n=0
+  printf '%s\n' "$n"
+}
+retry_due() {
+  local name=$1 now last n delay
+  now=$(awk '{print int($1)}' /proc/uptime)
+  last=$(counter "/run/vpn-watchdog.retry.$name")
+  n=$(counter "/run/vpn-watchdog.count.$name")
+  (( n > 5 )) && n=5
+  delay=$((60 * (1 << (n > 0 ? n - 1 : 0))))
+  (( delay > 900 )) && delay=900
+  [[ ! -f /run/vpn-watchdog.retry.$name ]] || (( now - last >= delay )) || return 1
+  printf '%s\n' "$now" >"/run/vpn-watchdog.retry.$name"
+  printf '%s\n' "$((n < 5 ? n + 1 : 5))" >"/run/vpn-watchdog.count.$name"
+}
+retry_clear() {
+  rm -f "/run/vpn-watchdog.retry.$1" "/run/vpn-watchdog.count.$1"
+}
+snapshot() {
+  {
+    printf '\n%s — %s\n' "$(date '+%F %T')" "$1"
+    uptime
+    ps -eo pid,comm,pcpu,pmem --sort=-pcpu | head -12
+    cat /proc/pressure/cpu /proc/pressure/io 2>/dev/null
+  } >>"$LOG"
+}
+# Отдельная диагностика зависаний ядра, без автоматической перезагрузки.
+kernel_event=$(journalctl -k -b --since '10 minutes ago' --no-pager -o short-monotonic 2>/dev/null |
+  grep -Ei 'soft lockup|hard lockup|rcu.*stall|blocked for more than' | tail -1)
+if [[ -n $kernel_event ]]; then
+  event_id=$(printf '%s' "$kernel_event" | sha256sum | cut -d' ' -f1)
+  if [[ $(cat /run/vpn-watchdog.kernel-event 2>/dev/null) != "$event_id" ]]; then
+    printf '%s\n' "$event_id" >/run/vpn-watchdog.kernel-event
+    log "ядро сообщило о зависании — нужна проверка VPS; подробности в journalctl -k"
+    snapshot "зависание ядра"
+  fi
+fi
 jget() { python3 -c "import json,sys; print(json.load(open('$SERVER'))['$1'])"; }
 
 [[ -f $SERVER ]] || exit 0
@@ -41,15 +81,14 @@ fi
 
 # 1. Модуль ядра
 if ! lsmod | grep -q '^amneziawg'; then
+  retry_due module || exit 1
   if ! modprobe amneziawg 2>/dev/null; then
-    log "модуль amneziawg не загружается (ядро $(uname -r)) — пересобираю"
-    export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
-    apt-get install -y -qq "linux-headers-$(uname -r)" >/dev/null 2>&1
-    dkms autoinstall >/dev/null 2>&1
-    if modprobe amneziawg 2>/dev/null; then log "модуль пересобран и загружен"
-    else log "ОШИБКА: модуль не собрался, нужна ручная проверка: dkms status; dmesg | tail"; exit 1; fi
+    log "модуль amneziawg не загружается (ядро $(uname -r)) — нужна ручная проверка dkms status; автоматическая сборка отключена"
+    exit 1
   fi
 fi
+
+retry_clear module
 
 # 2. Пересылка пакетов
 if [[ "$(sysctl -n net.ipv4.ip_forward)" != 1 ]]; then
@@ -70,24 +109,27 @@ healthy() {
   ip link show "$IFACE" >/dev/null 2>&1 && [[ "$(awg show "$IFACE" listen-port 2>/dev/null)" == "$PORT" ]]
 }
 if ! healthy; then
-  n=$(( $(cat "$FAILS" 2>/dev/null || echo 0) + 1 ))
-  echo "$n" >"$FAILS"
-  if (( n <= 3 )); then
-    log "VPN не работает (попытка $n) — перезапускаю"
+  if retry_due awg; then
+    log "VPN не работает — перезапускаю с ограничением частоты"
+    snapshot "перед восстановлением AmneziaWG"
     systemctl restart "awg-quick@$IFACE" 2>>"$LOG"
-  else
-    log "VPN не поднимается $((n - 1)) раз подряд — пересоздаю конфиг сервера из /etc/vpn и перезапускаю"
-    /usr/local/bin/vpn apply --restart >>"$LOG" 2>&1
+    if healthy; then
+      log "VPN снова работает"
+      retry_clear awg
+    fi
   fi
-  if healthy; then log "VPN снова работает"; rm -f "$FAILS"; fi
 else
-  rm -f "$FAILS"
+  retry_clear awg
 fi
 
 # 5. Правила iptables
-if healthy && ! /usr/local/sbin/vpn-rules check; then
-  log "правила iptables пропали — ставлю заново"
-  /usr/local/sbin/vpn-rules up 2>>"$LOG" && log "правила восстановлены"
+if healthy; then
+  if /usr/local/sbin/vpn-rules check; then
+    retry_clear rules
+  elif retry_due rules; then
+    log "правила iptables пропали — ставлю заново"
+    /usr/local/sbin/vpn-rules up 2>>"$LOG" && log "правила восстановлены"
+  fi
 fi
 
 # 6. Внешний IP (раз в 10 минут, чтобы не дёргать сервисы). Если IP задан вручную (install.sh --ip),
@@ -101,44 +143,66 @@ if (( 10#$(date +%M) % 10 == 0 )); then
   fi
   # Есть ли у самого сервера интернет (если нет — проблема у хостинга, а не у VPN).
   if ! ping -c 2 -W 3 -q 1.1.1.1 >/dev/null 2>&1 && ! ping -c 2 -W 3 -q 8.8.8.8 >/dev/null 2>&1; then
-    log "у сервера нет интернета (1.1.1.1 и 8.8.8.8 не отвечают) — проверьте хостинг"
+    log "две внешние цели не отвечают на ICMP — возможна проблема сети VPS (не доказательство отказа VPN)"
   fi
 fi
 
 # 7. Блокировка рекламы: если dnsmasq упал, у устройств с ней не открываются сайты — поднимаем.
-if [[ -f /etc/vpn/adblock-on ]] && healthy && ! ss -lun | grep -q "10.8.0.1:53 "; then
-  log "DNS с блокировкой рекламы (dnsmasq) не работает — перезапускаю"
-  systemctl restart dnsmasq 2>>"$LOG"
-  sleep 2
-  ss -lun | grep -q "10.8.0.1:53 " && log "dnsmasq снова работает"
+if [[ -f /etc/vpn/adblock-on ]] && healthy; then
+  if ss -lun | grep -q "10.8.0.1:53 "; then
+    retry_clear dns
+  elif retry_due dns; then
+    log "DNS с блокировкой рекламы (dnsmasq) не работает — перезапускаю"
+    systemctl restart dnsmasq 2>>"$LOG"
+    sleep 2
+    if ss -lun | grep -q "10.8.0.1:53 "; then
+      retry_clear dns
+      log "dnsmasq снова работает"
+    fi
+  fi
 fi
 
 # 8. TikTok через Cloudflare WARP (warp.sh): туннель поднят, WARP отвечает, список адресов свежий.
 #    WARP не отвечает — убираем маршрут, чтобы TikTok шёл хотя бы с IP сервера, а не пропадал.
 if [[ -f /etc/vpn/warp-on ]]; then
   if ! ip link show warp >/dev/null 2>&1; then
-    systemctl restart wg-quick@warp 2>>"$LOG"
-    if ip link show warp >/dev/null 2>&1; then
-      log "туннель WARP падал — поднял"; rm -f /run/vpn-watchdog.warp-fails
-    else
-      n=$(( $(cat /run/vpn-watchdog.warp-fails 2>/dev/null || echo 0) + 1 )); echo "$n" >/run/vpn-watchdog.warp-fails
-      log "туннель WARP не поднимается (TikTok идёт с IP сервера) — проверьте: bash warp.sh status"
-      if (( n >= 60 )); then  # час без успеха — перестаём пытаться
-        rm -f /etc/vpn/warp-on /run/vpn-watchdog.warp-fails
-        log "WARP так и не поднялся за час — сторож больше его не трогает. Включить снова: bash warp.sh"
+    if retry_due warp; then
+      systemctl restart wg-quick@warp 2>>"$LOG"
+      if ip link show warp >/dev/null 2>&1; then
+        log "туннель WARP поднят; проверяю доступность"
+      else
+        log "туннель WARP не поднимается — повторю с паузой"
       fi
     fi
   fi
-  if ip link show warp >/dev/null 2>&1; then
-    if /usr/local/sbin/vpn-warp test 2>/dev/null | grep -q 'warp=on'; then
+  if ip link show warp >/dev/null 2>&1 &&
+     /usr/local/sbin/vpn-warp test 2>/dev/null | grep -q 'warp=on'; then
+    rm -f /run/vpn-watchdog.warp-bad
+    good=$(counter /run/vpn-watchdog.warp-good)
+    (( good < 2 )) && good=$((good + 1))
+    echo "$good" >/run/vpn-watchdog.warp-good
+    if (( good >= 2 )); then
+      retry_clear warp
       if ! /usr/local/sbin/vpn-warp check; then
-        /usr/local/sbin/vpn-warp rules-up 2>>"$LOG" && log "WARP работает — TikTok снова идёт через WARP"
-      elif (( 10#$(date +%M) % 10 == 5 )); then
-        /usr/local/sbin/vpn-warp refresh 2>>"$LOG"
+        if retry_due warp-rules; then
+          /usr/local/sbin/vpn-warp rules-up 2>>"$LOG" && log "WARP работает — маршруты восстановлены"
+        fi
+      else
+        retry_clear warp-rules
+        if (( 10#$(date +%M) % 10 == 5 )); then
+          /usr/local/sbin/vpn-warp refresh 2>>"$LOG"
+        fi
       fi
-    elif ip route show table 7777 2>/dev/null | grep -q .; then
-      ip route flush table 7777
-      log "WARP не отвечает — TikTok временно идёт с IP сервера"
+    fi
+  else
+    rm -f /run/vpn-watchdog.warp-good
+    bad=$(counter /run/vpn-watchdog.warp-bad)
+    (( bad < 3 )) && bad=$((bad + 1))
+    echo "$bad" >/run/vpn-watchdog.warp-bad
+    if (( bad >= 3 )) && ip route show table 7777 2>/dev/null | grep -q .; then
+      if ip route flush table 7777; then
+        log "WARP не отвечает три проверки подряд — временно используется IP сервера"
+      fi
     fi
   fi
 fi
@@ -150,13 +214,14 @@ alert() {  # имя, 1/0 (плохо?), текст проблемы, текст 
   if [[ $2 == 1 ]]; then
     n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$f"
     if (( n == 2 )); then
+      [[ $1 != cpu ]] || snapshot "высокая загрузка CPU"
       echo "$(date '+%F %T') 🔴 $3" >>"$LOG"
-      [[ -x /usr/local/bin/vpn-bot && -f /etc/vpn/bot.env ]] && (timeout 30 /usr/local/bin/vpn-bot notify "🔴 $3" >/dev/null 2>&1 &)
+      [[ -x /usr/local/bin/vpn-bot && -f /etc/vpn/bot.env ]] && (timeout 30 /usr/local/bin/vpn-bot notify "🔴 $3" 9>&- >/dev/null 2>&1 &)
     fi
   elif [[ -f "$f" ]]; then
     if (( $(cat "$f") >= 2 )); then
       echo "$(date '+%F %T') 🟢 $4" >>"$LOG"
-      [[ -x /usr/local/bin/vpn-bot && -f /etc/vpn/bot.env ]] && (timeout 30 /usr/local/bin/vpn-bot notify "🟢 $4" >/dev/null 2>&1 &)
+      [[ -x /usr/local/bin/vpn-bot && -f /etc/vpn/bot.env ]] && (timeout 30 /usr/local/bin/vpn-bot notify "🟢 $4" 9>&- >/dev/null 2>&1 &)
     fi
     rm -f "$f"
   fi
