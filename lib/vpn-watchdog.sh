@@ -33,7 +33,7 @@ log() {
 counter() {
   local n
   n=$(cat "$1" 2>/dev/null)
-  [[ $n =~ ^[0-9]{1,6}$ ]] || n=0
+  [[ $n =~ ^(0|[1-9][0-9]{0,11})$ ]] || n=0
   printf '%s\n' "$n"
 }
 retry_due() {
@@ -148,11 +148,18 @@ if (( 10#$(date +%M) % 10 == 0 )); then
 fi
 
 # 7. Блокировка рекламы: если dnsmasq упал, у устройств с ней не открываются сайты — поднимаем.
-if [[ -f /etc/vpn/adblock-on ]] && healthy && ! ss -lun | grep -q "10.8.0.1:53 "; then
-  log "DNS с блокировкой рекламы (dnsmasq) не работает — перезапускаю"
-  systemctl restart dnsmasq 2>>"$LOG"
-  sleep 2
-  ss -lun | grep -q "10.8.0.1:53 " && log "dnsmasq снова работает"
+if [[ -f /etc/vpn/adblock-on ]] && healthy; then
+  if ss -lun | grep -q "10.8.0.1:53 "; then
+    retry_clear dns
+  elif retry_due dns; then
+    log "DNS с блокировкой рекламы (dnsmasq) не работает — перезапускаю"
+    systemctl restart dnsmasq 2>>"$LOG"
+    sleep 2
+    if ss -lun | grep -q "10.8.0.1:53 "; then
+      retry_clear dns
+      log "dnsmasq снова работает"
+    fi
+  fi
 fi
 
 # 8. TikTok через Cloudflare WARP (warp.sh): туннель поднят, WARP отвечает, список адресов свежий.
