@@ -10,7 +10,6 @@
 
 IFACE=awg0
 LOG=/var/log/vpn-watchdog.log
-FAILS=/run/vpn-watchdog.fails
 SERVER=/etc/vpn/server.json
 LOCK=/run/vpn-watchdog.lock
 
@@ -42,12 +41,12 @@ retry_due() {
   now=$(awk '{print int($1)}' /proc/uptime)
   last=$(counter "/run/vpn-watchdog.retry.$name")
   n=$(counter "/run/vpn-watchdog.count.$name")
-  (( n > 4 )) && n=4
-  delay=$((60 * (1 << n)))
+  (( n > 5 )) && n=5
+  delay=$((60 * (1 << (n > 0 ? n - 1 : 0))))
   (( delay > 900 )) && delay=900
   [[ ! -f /run/vpn-watchdog.retry.$name ]] || (( now - last >= delay )) || return 1
   printf '%s\n' "$now" >"/run/vpn-watchdog.retry.$name"
-  printf '%s\n' "$((n + 1))" >"/run/vpn-watchdog.count.$name"
+  printf '%s\n' "$((n < 5 ? n + 1 : 5))" >"/run/vpn-watchdog.count.$name"
 }
 retry_clear() {
   rm -f "/run/vpn-watchdog.retry.$1" "/run/vpn-watchdog.count.$1"
